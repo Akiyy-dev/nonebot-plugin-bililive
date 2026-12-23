@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
+import time
 from datetime import datetime, timedelta
+from functools import partial
 from time import monotonic
 
 from apscheduler.events import (
@@ -48,6 +50,7 @@ WEB_DYNAMIC_TYPE_MESSAGES = {
 }
 DYNAMIC_FETCH_CONCURRENCY = 4
 DYNAMIC_THROTTLE_SECONDS = 1
+_processing_uids: set[int] = set()
 _dynamic_scheduler_stopping = False
 _dynamic_listener_events = (
     EVENT_JOB_EXECUTED | EVENT_JOB_ERROR | EVENT_JOB_MISSED | EVENT_SCHEDULER_STARTED
@@ -104,6 +107,17 @@ async def get_user_dynamics_with_web_fallback(uid: int) -> tuple[list, bool]:
 
 
 async def process_dynamic_uid(uid: int):
+    # 另一 UID 出错时，下一轮调度可能在上一轮截图或发送结束前开始。
+    if uid in _processing_uids:
+        return
+    _processing_uids.add(uid)
+    try:
+        await _process_dynamic_uid(uid)
+    finally:
+        _processing_uids.discard(uid)
+
+
+async def _process_dynamic_uid(uid: int):
     user = await db.get_user(uid=uid)
     if user is None:
         logger.warning(f"动态推送跳过异常订阅 UID：{uid}")
@@ -137,57 +151,71 @@ async def process_dynamic_uid(uid: int):
 
     dynamic_risk_control_until.pop(uid, None)
 
-    if not dynamics:
+    # 缺失或异常的发布时间不能用来判断新旧，也不能推进去重进度。
+    fetched_at = int(time.time())
+    dynamics = [item for item in dynamics if 0 < item.pub_ts <= fetched_at]
+    if not dynamics or uid not in offset:
         return
     name = get_dynamic_author_name(dynamics[0], use_web_fallback)
 
-    if uid not in offset:  # 已删除
-        return
-    elif offset[uid] == -1:  # 第一次爬取
-        await db.set_dynamic_offset(
-            uid,
-            max(get_dynamic_id(item, use_web_fallback) for item in dynamics),
-        )
-        return
-
-    dynamic = None
-    for dynamic in sorted(
-        dynamics,
-        key=lambda x: get_dynamic_id(x, use_web_fallback),  # 动态从旧到新排列
-    ):
+    # 首轮可能只返回部分历史动态。ID 只用于去重，发布时间决定能否推送。
+    ordered = sorted(dynamics, key=lambda item: get_dynamic_id(item, use_web_fallback))
+    push_list = None
+    for dynamic in ordered:
+        if uid not in offset:
+            return
         dynamic_id = get_dynamic_id(dynamic, use_web_fallback)
+        if dynamic_id <= offset[uid]:
+            continue
         dynamic_type = get_dynamic_type(dynamic, use_web_fallback)
-        if dynamic_id > offset[uid]:
-            logger.info(f"检测到新动态（{dynamic_id}）：{name}（{uid}）")
-            image, err = await get_dynamic_screenshot(dynamic_id)
-            url = f"https://t.bilibili.com/{dynamic_id}"
-            if image is None:
-                logger.debug(f"动态不存在，已跳过：{url}")
-                return
-            elif should_skip_dynamic(dynamic_type, use_web_fallback):
-                logger.debug(f"无需推送的动态 {dynamic_type}，已跳过：{url}")
-                await db.set_dynamic_offset(uid, dynamic_id)
-                return
-            message = (
-                f"{name} {get_dynamic_type_message(dynamic_type, use_web_fallback)}：\n"
-                + str(f"动态图片可能截图异常：{err}\n" if err else "")
-                + MessageSegment.image(image)
-                + f"\n{url}"
-            )
-
+        if should_skip_dynamic(dynamic_type, use_web_fallback):
+            continue
+        if push_list is None:
             push_list = await db.get_push_list(uid, "dynamic")
-            for sets in push_list:
-                await safe_send(
-                    bot_id=sets.bot_id,
-                    send_type=sets.type,
-                    type_id=sets.type_id,
-                    message=message,
-                    at=bool(sets.at) and plugin_config.bililive_dynamic_at,
-                )
+        if not any(
+            db.pending_dynamic(sub, dynamic_id, dynamic.pub_ts) for sub in push_list
+        ):
+            continue
 
+        logger.info(f"检测到新动态（{dynamic_id}）：{name}（{uid}）")
+        image, err = await get_dynamic_screenshot(dynamic_id)
+        url = f"https://t.bilibili.com/{dynamic_id}"
+        if image is None:
+            if err == "动态不存在":
+                logger.debug(f"动态不存在，已跳过：{url}")
+                continue
+            logger.debug(f"动态截图失败，保留进度等待重试：{url} {err}")
+            return
+        message = (
+            f"{name} {get_dynamic_type_message(dynamic_type, use_web_fallback)}：\n"
+            + str(f"动态图片可能截图异常：{err}\n" if err else "")
+            + MessageSegment.image(image)
+            + f"\n{url}"
+        )
+
+        for sub in push_list:
+            # 截图或向其他群发送期间，订阅可能已关闭或重新开启。
+            state = db.pending_dynamic(sub, dynamic_id, dynamic.pub_ts)
+            if state is None:
+                continue
+            await safe_send(
+                bot_id=sub.bot_id,
+                send_type=sub.type,
+                type_id=sub.type_id,
+                message=message,
+                at=bool(sub.at) and plugin_config.bililive_dynamic_at,
+                can_send=partial(db.is_current_dynamic_sub, sub, state),
+            )
+            state.last_sent_id = dynamic_id
+
+        if uid in offset:
             await db.set_dynamic_offset(uid, dynamic_id)
 
-    if dynamic:
+    # 批量跳过历史和无需推送的类型，避免每条都重写缓存。
+    latest_id = get_dynamic_id(ordered[-1], use_web_fallback)
+    if uid in offset and latest_id > offset[uid]:
+        await db.set_dynamic_offset(uid, latest_id)
+    if name != user.name:
         await db.update_user(uid, name)
 
 
@@ -221,7 +249,7 @@ def _stop_dynamic_scheduler():
     _dynamic_scheduler_stopping = True
     if plugin_config.bililive_dynamic_interval == 0:
         with contextlib.suppress(ValueError):
-            scheduler.remove_listener(dynamic_lisener, _dynamic_listener_events)
+            scheduler.remove_listener(dynamic_lisener)
     with contextlib.suppress(Exception):
         scheduler.remove_job("dynamic_sched")
 

@@ -7,59 +7,51 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, e.g. v2.0.6
+        description: Existing release tag, e.g. v2.2.1
         required: true
+        type: string
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  TAG_NAME: ${{ inputs.tag || github.ref_name }}
+
 jobs:
-  release:
+  publish:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       id-token: write
-      contents: write
 
     steps:
+      - name: Validate tag before checkout
+        shell: bash
+        run: |
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ ]]; then
+            echo "Expected a version tag such as v2.2.1" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+          ref: refs/tags/${{ env.TAG_NAME }}
+          persist-credentials: false
 
       - name: Setup Python environment
         uses: ./.github/actions/setup-python
         with:
           python-version: "3.11"
 
-      - name: Install release validation tools
-        run: python -m pip install twine
-
-      - name: Get Version
-        id: version
+      - name: Check package version against tag
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG_NAME="${{ github.event.inputs.tag }}"
-          else
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
-          fi
-
-          if [[ "$TAG_NAME" != v* ]]; then
-            echo "Tag must start with v: $TAG_NAME"
+          version=$(pdm show --version)
+          if [[ "v$version" != "$TAG_NAME" ]]; then
+            echo "Package version $version does not match $TAG_NAME" >&2
             exit 1
           fi
-
-          echo "VERSION=$(pdm show --version)" >> "$GITHUB_OUTPUT"
-          echo "TAG_VERSION=${TAG_NAME#v}" >> "$GITHUB_OUTPUT"
-          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Check Version
-        if: steps.version.outputs.VERSION != steps.version.outputs.TAG_VERSION
-        run: |
-          echo "Package version: ${{ steps.version.outputs.VERSION }}"
-          echo "Tag version: ${{ steps.version.outputs.TAG_VERSION }}"
-          exit 1
 
       - name: Run tests
         run: pdm run test
@@ -89,20 +81,83 @@ jobs:
           asyncio.run(main())
           PY
 
-      - name: Build distributions
-        run: pdm build
-
-      - name: Check distributions
-        run: python -m twine check dist/*
-
-      - name: Publish Package
-        shell: bash
-        run: pdm publish --no-build
-
-      - name: Create or update GitHub release
-        shell: bash
+      - name: Build and check distributions
         run: |
-          gh release view "${{ steps.version.outputs.TAG_NAME }}" >/dev/null 2>&1 || gh release create "${{ steps.version.outputs.TAG_NAME }}" --generate-notes
-          gh release upload --clobber "${{ steps.version.outputs.TAG_NAME }}" dist/*.tar.gz dist/*.whl
+          python -m pip install twine
+          pdm build
+          python -m twine check dist/*
+
+      - name: Publish missing distributions to PyPI
+        run: pdm publish --no-build --skip-existing
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # A retry must attach the exact published files, even if a rebuild differs.
+      - name: Download and verify PyPI distributions
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import time
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          version = os.environ["TAG_NAME"][1:]
+          project = "nonebot-plugin-bililive"
+          base = f"{project.replace('-', '_')}-{version}"
+          filenames = (f"{base}.tar.gz", f"{base}-py3-none-any.whl")
+          for attempt in range(6):
+              if attempt:
+                  time.sleep(5)
+              try:
+                  with urlopen(f"https://pypi.org/pypi/{project}/{version}/json", timeout=30) as response:
+                      files = {item["filename"]: item for item in json.load(response)["urls"]}
+              except HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+                  continue
+              if all(name in files for name in filenames):
+                  break
+          else:
+              raise SystemExit("Both distributions must be available on PyPI")
+
+          Path("dist").mkdir()
+          for name in filenames:
+              item = files[name]
+              if not item["url"].startswith("https://files.pythonhosted.org/"):
+                  raise SystemExit(f"Unexpected file host for {name}")
+              with urlopen(item["url"], timeout=30) as response:
+                  data = response.read()
+              if hashlib.sha256(data).hexdigest() != item["digests"]["sha256"]:
+                  raise SystemExit(f"Checksum mismatch for {name}")
+              (Path("dist") / name).write_bytes(data)
+
+      - name: Create release and upload missing assets
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" --verify-tag --generate-notes
+          fi
+          assets=$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')
+          existing=$(mktemp -d)
+          for file in dist/*.tar.gz dist/*.whl; do
+            name=${file##*/}
+            if grep -Fxq -- "$name" <<< "$assets"; then
+              gh release download "$TAG_NAME" --pattern "$name" --dir "$existing"
+              if ! cmp -s "$file" "$existing/$name"; then
+                echo "Existing release asset differs from PyPI: $name" >&2
+                exit 1
+              fi
+            else
+              gh release upload "$TAG_NAME" "$file"
+            fi
+          done

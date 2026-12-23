@@ -50,11 +50,11 @@ def get_user_agent() -> str:
 
 
 def get_dynamic_api_headers(uid: int) -> dict[str, str]:
+    # 由浏览器根据当前页面生成 Origin。强制改成空间域名会导致请求被拒绝。
     return {
         "accept": "application/json, text/plain, */*",
         "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
         "referer": f"https://space.bilibili.com/{uid}/dynamic",
-        "origin": "https://space.bilibili.com",
     }
 
 

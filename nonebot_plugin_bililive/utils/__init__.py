@@ -3,6 +3,7 @@ import contextlib
 import datetime
 import re
 import sys
+from collections.abc import Callable
 from typing import Annotated
 
 import httpx
@@ -216,10 +217,21 @@ def calc_time_total(t):
     return total
 
 
-async def safe_send(bot_id, send_type, type_id, message, at=False):
+async def safe_send(
+    bot_id,
+    send_type,
+    type_id,
+    message,
+    at=False,
+    *,
+    can_send: Callable[[], bool] | None = None,
+):
     """发送出现错误时, 尝试重新发送, 并捕获异常且不会中断运行"""
 
     async def _safe_send(bot, send_type, type_id, message):
+        # 查询 @全体 次数或切换备用机器人时，原订阅可能已经失效。
+        if can_send is not None and not can_send():
+            return
         result = await bot.call_api(
             f"send_{send_type}_msg",
             **{
@@ -238,7 +250,8 @@ async def safe_send(bot_id, send_type, type_id, message, at=False):
                 message = MessageSegment.at("all") + message
             try:
                 result = await _safe_send(bot, send_type, type_id, message)
-                logger.info(f"尝试使用 Bot（{bot_id}）推送成功")
+                if result is not None:
+                    logger.info(f"尝试使用 Bot（{bot_id}）推送成功")
                 return result
             except Exception:
                 continue

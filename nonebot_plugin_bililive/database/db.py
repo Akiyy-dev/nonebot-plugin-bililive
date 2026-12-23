@@ -1,12 +1,15 @@
 import asyncio
 import inspect
 import json
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from nonebot import get_driver, logger
 from packaging.version import Version as version_parser
 from tortoise import Tortoise
+from tortoise.transactions import in_transaction
 
 get_current_context: Callable[[], object | None] | None
 
@@ -37,10 +40,24 @@ dynamic_offset = {}
 _db_init_lock = asyncio.Lock()
 
 
+@dataclass(slots=True)
+class DynamicSubscription:
+    """仅在本次开启期间有效。部分发送被中断时，记住已发到哪个接收方。"""
+
+    since: int
+    last_sent_id: int = -1
+
+
+def _dynamic_target(sub: Sub) -> tuple[int, str, int, int]:
+    return sub.uid, sub.type, sub.type_id, sub.bot_id
+
+
 class DB:
     """数据库交互类，与增删改查无关的部分不应该在这里面实现"""
 
     _ready = False
+    # 同一机器人、同一位置的重复订阅共用进度，不改写旧数据库。
+    _dynamic_subs: dict[tuple[int, str, int, int], DynamicSubscription] = {}
 
     @classmethod
     def get_dynamic_offset_path(cls) -> Path:
@@ -93,12 +110,14 @@ class DB:
     async def init(cls):
         """初始化数据库"""
         async with _db_init_lock:
+            cls._dynamic_subs.clear()
             await cls._do_init()
 
     @classmethod
     async def close(cls):
         async with _db_init_lock:
             cls._ready = False
+            cls._dynamic_subs.clear()
             await cls.save_dynamic_offsets()
             await Tortoise.close_connections()
 
@@ -149,7 +168,9 @@ class DB:
             return
         try:
             raw_offsets = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+            if not isinstance(raw_offsets, dict):
+                raise ValueError("动态偏移量缓存应为 JSON 对象")
+        except (OSError, ValueError):
             logger.warning("动态偏移量缓存读取失败，将使用当前内存状态继续运行")
             return
 
@@ -157,7 +178,7 @@ class DB:
             try:
                 uid = int(uid_str)
                 dynamic_id = int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if uid in dynamic_offset:
                 dynamic_offset[uid] = dynamic_id
@@ -269,6 +290,21 @@ class DB:
         return await cls.get_subs(uid=uid, **{func: True})
 
     @classmethod
+    def pending_dynamic(
+        cls, sub: Sub, dynamic_id: int, pub_ts: int
+    ) -> DynamicSubscription | None:
+        """返回本次开启后尚未收到该动态的订阅。"""
+        state = cls._dynamic_subs.get(_dynamic_target(sub))
+        if state and pub_ts > state.since and dynamic_id > state.last_sent_id:
+            return state
+        return None
+
+    @classmethod
+    def is_current_dynamic_sub(cls, sub: Sub, state: DynamicSubscription) -> bool:
+        """关闭再开启或重新关注后，之前排队的发送已经失效。"""
+        return cls._dynamic_subs.get(_dynamic_target(sub)) is state
+
+    @classmethod
     async def get_sub_list(cls, type, type_id) -> list[Sub]:
         """获取指定位置的推送列表"""
         return await cls.get_subs(type=type, type_id=type_id)
@@ -276,47 +312,45 @@ class DB:
     @classmethod
     async def add_sub(cls, *, name, **kwargs) -> bool:
         """添加订阅"""
-        if not await Sub.add(**kwargs):
-            return False
-        await cls.add_user(uid=kwargs["uid"], name=name)
-        if kwargs["type"] == "group":
-            await cls.add_group(id=kwargs["type_id"], admin=True)
-        await cls.update_uid_list()
-        return True
+        # 可修改的推送设置不参与判重。串行执行检查和写入，避免同时关注插入多行。
+        key = {k: kwargs[k] for k in ("uid", "type", "type_id", "bot_id")}
+        async with in_transaction("bililive"):
+            if await Sub.get(**key).exists():
+                return False
+            await Sub.create(**kwargs)
+            await cls.add_user(uid=kwargs["uid"], name=name)
+            if kwargs["type"] == "group":
+                await cls.add_group(id=kwargs["type_id"], admin=True)
+            await cls.update_uid_list()
+            return True
 
     @classmethod
     async def delete_sub(cls, uid, type, type_id) -> bool:
         """删除指定订阅"""
-        if await Sub.delete(uid=uid, type=type, type_id=type_id):
+        async with in_transaction("bililive"):
+            if not await Sub.delete(uid=uid, type=type, type_id=type_id):
+                return False
             await cls.delete_user(uid=uid)
             await cls.update_uid_list()
             return True
-        # 订阅不存在
-        return False
 
     @classmethod
     async def delete_sub_list(cls, type, type_id):
         """删除指定位置的推送列表"""
         async for sub in Sub.get(type=type, type_id=type_id):
             await cls.delete_sub(uid=sub.uid, type=sub.type, type_id=sub.type_id)
-        await cls.update_uid_list()
 
     @classmethod
     async def set_sub(cls, conf, switch, **kwargs):
         """开关订阅设置"""
-        sub = await cls.get_sub(**kwargs)
-        if not sub:
-            return False
-        previous = getattr(sub, conf, None)
-        updated = await Sub.update(kwargs, **{conf: switch})
-        if not updated:
-            return False
-        if conf == "dynamic":
-            if switch and not previous:
-                dynamic_offset[int(kwargs["uid"])] = -1
-                await cls.save_dynamic_offsets()
-            await cls.update_uid_list()
-        return True
+        if conf != "dynamic":
+            return await Sub.update(kwargs, **{conf: switch})
+        # 快速关闭再开启时，必须先让订阅列表看到关闭状态。
+        async with in_transaction("bililive"):
+            updated = await Sub.update(kwargs, dynamic=switch)
+            if updated:
+                await cls.update_uid_list()
+            return updated
 
     @classmethod
     async def get_version(cls):
@@ -391,25 +425,27 @@ class DB:
     @classmethod
     async def update_uid_list(cls):
         """更新需要推送的 UP 主列表"""
-        subs = Sub.all()
-        uid_list["live"]["list"] = list(
-            set([sub.uid async for sub in subs if sub.live])
-        )
-        uid_list["dynamic"]["list"] = list(
-            set([sub.uid async for sub in subs if sub.dynamic])
-        )
+        subs = await Sub.all()
+        targets = {_dynamic_target(sub) for sub in subs if sub.dynamic}
+        now = int(time.time())
+        cls._dynamic_subs = {
+            key: cls._dynamic_subs.get(key) or DynamicSubscription(now) for key in targets
+        }
+        dynamic_uids = {uid for uid, *_ in targets}
+        uid_list["live"]["list"] = list({sub.uid for sub in subs if sub.live})
+        uid_list["dynamic"]["list"] = list(dynamic_uids)
 
         # 清除没有订阅的 offset
         changed = False
         dynamic_offset_keys = set(dynamic_offset)
-        dynamic_uids = set(uid_list["dynamic"]["list"])
         for uid in dynamic_offset_keys - dynamic_uids:
             del dynamic_offset[uid]
             changed = True
         for uid in dynamic_uids - dynamic_offset_keys:
             dynamic_offset[uid] = -1
             changed = True
-        if changed:
+        # 初始化时等 load_dynamic_offsets 读完旧缓存再写入。
+        if changed and cls._ready:
             await cls.save_dynamic_offsets()
 
     async def backup(self):

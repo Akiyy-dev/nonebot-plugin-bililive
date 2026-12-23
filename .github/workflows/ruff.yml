@@ -5,7 +5,10 @@ on:
     branches:
       - master
       - dev
-  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   ruff:
@@ -18,4 +21,4 @@ jobs:
       - name: Run Ruff Lint
         uses: chartboost/ruff-action@v1
         with:
-          args: check .
+          args: check

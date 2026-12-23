@@ -22,17 +22,24 @@ class WebDynamicItem:
     dynamic_id: int
     dynamic_type: str
     author_name: str
+    pub_ts: int = 0
 
 
 def parse_web_dynamic_items(payload: dict) -> list[WebDynamicItem]:
-    items = payload.get("data", {}).get("items") or []
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return []
     parsed_items = []
-    for item in items:
+    for item in data["items"]:
+        if not isinstance(item, dict) or not isinstance(item.get("modules"), dict):
+            continue
         dynamic_id = item.get("id_str")
-        modules = item.get("modules") or {}
-        author_name = (modules.get("module_author") or {}).get("name")
-        dynamic_type = item.get("type") or ""
-        if not dynamic_id or not author_name:
+        author = item["modules"].get("module_author")
+        dynamic_type = item.get("type", "")
+        if not isinstance(author, dict) or not isinstance(dynamic_type, str):
+            continue
+        author_name = author.get("name")
+        if not dynamic_id or not isinstance(author_name, str) or not author_name:
             continue
         try:
             parsed_items.append(
@@ -40,14 +47,17 @@ def parse_web_dynamic_items(payload: dict) -> list[WebDynamicItem]:
                     dynamic_id=int(dynamic_id),
                     dynamic_type=dynamic_type,
                     author_name=author_name,
+                    pub_ts=int(author.get("pub_ts") or 0),
                 )
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return parsed_items
 
 
 def parse_web_dynamic_payload(payload: dict) -> list[WebDynamicItem]:
+    if not isinstance(payload, dict):
+        raise WebDynamicError(-1, "invalid dynamic response")
     if payload.get("code") != 0:
         raise WebDynamicError(
             payload.get("code"),

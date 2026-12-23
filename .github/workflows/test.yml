@@ -7,8 +7,11 @@ on:
       - dev
     paths-ignore:
       - README.md
-  pull_request:
+  workflow_call:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: test-${{ github.workflow }}-${{ github.ref }}

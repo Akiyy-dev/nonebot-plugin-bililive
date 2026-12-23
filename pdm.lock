@@ -4,8 +4,8 @@
 [metadata]
 groups = ["default", "dev"]
 strategy = []
-lock_version = "4.5.0"
-content_hash = "sha256:8295fe5e295d306dad4af1ea8fb12f32404fb19e058eff5dcfb2af5a650adcea"
+lock_version = "4.6.0"
+content_hash = "sha256:363843ace1150fcd8b7ef2041e579df9d5d0208ce385e5d6af6518c324850ed6"
 
 [[metadata.targets]]
 requires_python = "~=3.10"
